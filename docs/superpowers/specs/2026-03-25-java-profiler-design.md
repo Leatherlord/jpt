@@ -20,7 +20,7 @@ A Java instrumentation-based profiler implemented as a `-javaagent` JAR. It inte
 4. Print a configurable top-N report sorted by total inclusive time, self time, or average time.
 5. Optionally export all method data to a CSV file.
 6. Validate correctness against the Pokemon test program.
-7. Compare results with VisualVM (CPU sampling mode) and document findings.
+7. Compare results with JFR (Java Flight Recorder, CPU sampling mode) and document findings.
 
 ---
 
@@ -314,14 +314,16 @@ java \
 
 ---
 
-## Comparison with VisualVM
+## Comparison with JFR (Java Flight Recorder)
 
-1. Ensure `jvisualvm` is available: `$JAVA_HOME/bin/jvisualvm` (ships with JDK).
-2. Run the Pokemon battle without the agent while VisualVM is open.
-3. Attach VisualVM → Profiler tab → CPU → Start.
-4. Wait for the battle to finish → Stop profiling → note top-5 hot methods.
-5. Run again with the custom agent → note top-5 from the report.
-6. Document differences: sampling may miss short-lived methods; instrumentation adds overhead but captures every invocation.
+1. Run the Pokemon battle **without** the agent but with JFR enabled:
+   ```bash
+   java -XX:StartFlightRecording=duration=60s,filename=pokemon.jfr \
+        -cp Pokemon/lib/Pokemon.jar:Pokemon/target/classes Main
+   ```
+2. Extract hot methods from the recording: `jfr print --events jdk.ExecutionSample pokemon.jfr` and aggregate by method name.
+3. Run again with the custom agent → note top-5 from the report.
+4. Document differences: JFR sampling may miss short-lived methods; instrumentation adds overhead but captures every invocation.
 
 ---
 
@@ -333,7 +335,7 @@ java \
 - Nested calls show correct self-time (self < inclusive for `Battle#go`).
 - Top-N and sort key change output correctly.
 - CSV file is produced and parseable when `csv=` is set; it contains **all** methods, not just top N.
-- Comparison table with VisualVM is documented in lab report.
+- Comparison table with JFR is documented in lab report.
 
 ---
 
