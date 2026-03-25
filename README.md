@@ -1,6 +1,6 @@
 # JPT — Java Profiler TuneIT
 
-A custom Java profiler built with Javassist bytecode instrumentation. JPT attaches as a `-javaagent`, intercepts every method entry and exit at class-load time, and produces a detailed CSV report with call counts, total time, average time, and self-time for every instrumented method.
+A custom Java profiler built with Javassist bytecode instrumentation as a project for Software Testing and Vibe-Coding university courses. JPT attaches as a `-javaagent`, intercepts every method entry and exit at class-load time, and produces a detailed CSV report with call counts, total time, average time, and self-time for every instrumented method.
 
 The profiler was validated against two established tools — JFR (sampling) and Arthas (instrumentation) — on a Pokemon battle simulation.
 
@@ -19,7 +19,6 @@ jpt/
 │   ├── lib/Pokemon.jar
 │   └── src/*.java
 ├── compare-arthas.sh          # Arthas comparison automation script
-├── arthas-commands.txt        # Arthas monitor command (regex mode)
 ├── report.csv                 # Sample profiler output
 └── tasks/
     └── profiler-comparison.md # Side-by-side results and analysis
