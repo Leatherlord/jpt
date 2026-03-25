@@ -21,7 +21,7 @@ This document describes a custom Java method profiler implemented as a `-javaage
 5. Support configurable top-N count and sort key (total time, self time, or average time).
 6. Export all collected method data as a CSV file when requested.
 7. Validate against the Pokemon test program.
-8. Compare profiler output with VisualVM CPU sampling and document findings.
+8. Compare profiler output with JFR (Java Flight Recorder) CPU sampling and document findings.
 
 ---
 
@@ -30,7 +30,7 @@ This document describes a custom Java method profiler implemented as a `-javaage
 - **As a student**, I want to run the Pokemon battle simulation with the profiler attached (just one extra JVM flag) so that I can see which methods consume the most CPU time without touching the Pokemon source code.
 - **As a developer**, I want to configure which packages are instrumented so that JDK internals do not pollute the report.
 - **As a developer**, I want to sort the report by total time, self time, or average time so that I can focus on different types of bottlenecks.
-- **As a student**, I want to compare profiler results with VisualVM so that I can understand the difference between instrumentation-based and sampling-based profiling.
+- **As a student**, I want to compare profiler results with JFR (Java Flight Recorder) so that I can understand the difference between instrumentation-based and sampling-based profiling.
 
 ---
 
@@ -143,7 +143,7 @@ java \
   ```bash
   javac --release 21 -cp Pokemon/lib/Pokemon.jar -d Pokemon/target/classes Pokemon/src/*.java
   ```
-- **VisualVM comparison:** Use `$JAVA_HOME/bin/jvisualvm` (ships with JDK). Attach to the Pokemon process, enable CPU sampling, run the battle, stop sampling, and note the top hot methods. Compare top-5 between VisualVM and the custom profiler.
+- **JFR comparison:** Use Java Flight Recorder (built into the JDK). Run the battle with `-XX:StartFlightRecording=duration=60s,filename=pokemon.jfr`, extract hot methods via `jfr print --events jdk.ExecutionSample`, and compare top-5 between JFR sampling and the custom profiler.
 
 ---
 
@@ -155,7 +155,7 @@ java \
 - Nested calls (`Battle#go` → `Pokemon#attack` → move methods) show correct self-time (self < inclusive for parent callers).
 - Top-N and sort key are changeable via agent args and reflected in output.
 - CSV file is produced and parseable when `csv=` is set, containing **all** collected methods.
-- A written comparison table between the custom profiler and VisualVM exists in the lab report.
+- A written comparison table between the custom profiler and JFR exists in the lab report.
 
 ---
 

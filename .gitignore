@@ -1,3 +1,14 @@
+# Build artifacts
+**/target/
+profiler/dependency-reduced-pom.xml
+
+# Generated recordings and output
+pokemon.jfr
 arthas-boot.jar
 arthas-output.txt
 arthas-logs/
+
+# IDE / editor
+.cursorrules
+*.iml
+.idea/
