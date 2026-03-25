@@ -18,7 +18,7 @@ A Java instrumentation-based profiler implemented as a `-javaagent` JAR. It inte
 2. Collect per-method: call count, total inclusive time (ms), average inclusive time (ms), total self time (ms), average self time (ms).
 3. Handle nested and recursive calls without double-counting using a thread-local call stack.
 4. Print a configurable top-N report sorted by total inclusive time, self time, or average time.
-5. Optionally export the report to a CSV file.
+5. Optionally export all method data to a CSV file.
 6. Validate correctness against the Pokemon test program.
 7. Compare results with VisualVM (CPU sampling mode) and document findings.
 
@@ -26,11 +26,11 @@ A Java instrumentation-based profiler implemented as a `-javaagent` JAR. It inte
 
 ## Non-Goals
 
-- No support for multi-JVM or distributed tracing.
 - No GUI or live monitoring — report is produced only at shutdown.
 - No heap/memory profiling, only CPU time.
 - No instrumentation of JDK bootstrap classes.
 - No support for class retransformation after initial load.
+- No multi-JVM or distributed tracing.
 
 ---
 
@@ -40,17 +40,15 @@ A Java instrumentation-based profiler implemented as a `-javaagent` JAR. It inte
 jpt/
 ├── pom.xml                          # Parent Maven POM
 ├── profiler/                        # Agent module
-│   ├── pom.xml
+│   ├── pom.xml                      # See Build section for required config
 │   └── src/
 │       └── main/
-│           ├── java/profiler/
-│           │   ├── ProfilerAgent.java
-│           │   ├── ProfilerTransformer.java
-│           │   ├── Profiler.java
-│           │   ├── MethodStats.java
-│           │   └── ProfilerReport.java
-│           └── resources/
-│               └── META-INF/MANIFEST.MF
+│           └── java/profiler/
+│               ├── ProfilerAgent.java
+│               ├── ProfilerTransformer.java
+│               ├── Profiler.java
+│               ├── MethodStats.java
+│               └── ProfilerReport.java
 ├── Pokemon/                         # Unchanged test target
 │   ├── lib/Pokemon.jar
 │   └── src/
@@ -65,65 +63,112 @@ jpt/
 
 ### `ProfilerAgent` (entry point)
 
-- `premain(String agentArgs, Instrumentation inst)` parses agent args string.
-- Supported args (key=value, comma-separated): `packages`, `topN`, `sortBy`, `csv`.
-- Registers `ProfilerTransformer` with `inst`.
-- Registers a JVM shutdown hook that calls `ProfilerReport.print(...)`.
+`premain(String agentArgs, Instrumentation inst)` parses the agent args string and registers the transformer and shutdown hook.
+
+**Supported args** (key=value pairs, comma-separated):
+
+| Arg | Type | Default | Description |
+|-----|------|---------|-------------|
+| `packages` | String | `""` | Semicolon-separated class name prefixes to instrument. Use `DEFAULT_PKG` as the literal token to match classes with no package. |
+| `topN` | int | `20` | How many methods to show in the report. |
+| `sortBy` | String | `total` | Sort key: `total` (inclusive time), `self`, or `avg`. |
+| `csv` | String | `""` | If set, path to a CSV file that receives **all** collected method data. |
 
 **Agent args example:**
 ```
-packages=ru.ifmo.se.pokemon;.,topN=15,sortBy=total,csv=report.csv
+packages=ru.ifmo.se.pokemon;DEFAULT_PKG,topN=15,sortBy=total,csv=report.csv
 ```
+
+`DEFAULT_PKG` matches classes with no package declaration (binary names containing no `/`, such as `Main`, `Florges`, `Ninjask`).
+
+Registers a JVM shutdown hook: `Runtime.getRuntime().addShutdownHook(new Thread(() -> ProfilerReport.print(...)))`.
+
+---
 
 ### `ProfilerTransformer` (Javassist instrumentation)
 
-Implements `ClassFileTransformer`. For each class:
+Implements `ClassFileTransformer`. The `transform()` method:
 
-1. Check if the class name starts with any prefix from `packages`. If not, return `null` (skip).
-2. Also skip `profiler.*` to prevent infinite recursion.
-3. Load the class via Javassist `ClassPool.getDefault()`.
-4. Iterate `ctClass.getDeclaredMethods()`.
-5. Skip native and abstract methods.
-6. Call `method.insertBefore("profiler.Profiler.enter(\"<fqn>\");")`.
-7. Call `method.insertAfter("profiler.Profiler.exit(\"<fqn>\");", true)` — the `true` flag wraps in `try-finally`, ensuring exit is called even on exceptions.
-8. Return `ctClass.toBytecode()`.
+1. Derive the canonical class name from the binary name (`binaryName.replace('/', '.')`).
+2. **Filter by package:** For each configured prefix:
+   - If prefix is `DEFAULT_PKG`: match if canonical name contains no `.`
+   - Otherwise: match if `canonicalName.startsWith(prefix)`
+   - If no prefix matches, return `null` (skip this class).
+3. **Always skip:** any class whose canonical name starts with `profiler.` (prevents infinite recursion).
+4. **Wrap entire transform in try-catch:** catch `NotFoundException`, `CannotCompileException`, `IOException` — log a warning to `System.err` and return `null` to skip the class safely.
+5. Create a new `ClassPool(true)` per invocation (thread-safe; `true` = append system classpath).
+6. Call `classPool.makeClass(new ByteArrayInputStream(classfileBuffer))` to load the class.
+7. Iterate `ctClass.getDeclaredMethods()`.
+8. For each method, skip if:
+   - `method.isEmpty()` (abstract or native)
+   - `method.getName().equals("<clinit>")` (static initializer — runs once, can cause ClassPool issues)
+   - `method.getName().equals("<init>")` (constructor — `insertAfter(asFinally=true)` is unreliable before `super()` completes; skip to avoid `CannotCompileException`)
+9. Build the fully-qualified method name:
+   ```java
+   String fqn = ctClass.getName() + "#" + method.getName();
+   ```
+10. Inject entry hook:
+    ```java
+    method.insertBefore("profiler.Profiler.enter(\"" + fqn + "\");");
+    ```
+11. Inject exit hook (wrapped in finally — called on both normal return and exception):
+    ```java
+    method.insertAfter("profiler.Profiler.exit(\"" + fqn + "\");", true);
+    ```
+12. Convert to bytecode:
+    ```java
+    byte[] result = ctClass.toBytecode();
+    ctClass.detach(); // release from ClassPool to prevent memory growth
+    return result;
+    ```
 
-The fully-qualified method name format: `ClassName#methodName` (e.g., `ru.ifmo.se.pokemon.Battle#go`).
+---
 
 ### `Profiler` (statistics registry)
 
 ```java
-// Thread-local call stack for self-time tracking
-private static final ThreadLocal<Deque<long[]>> STACK = ThreadLocal.withInitial(ArrayDeque::new);
-// long[] = { startNanos, childNanos }
+// Per-thread call stack: each frame is long[]{ startNanos, childNanos }
+private static final ThreadLocal<Deque<long[]>> STACK =
+    ThreadLocal.withInitial(ArrayDeque::new);
 
-// Global stats map
-private static final ConcurrentHashMap<String, long[]> STATS = new ConcurrentHashMap<>();
-// long[] = { calls, totalInclusiveNs, totalSelfNs }
+// Global stats: long[]{ calls, totalInclusiveNs, totalSelfNs }
+private static final ConcurrentHashMap<String, long[]> STATS =
+    new ConcurrentHashMap<>();
 
 public static void enter(String name) {
     STACK.get().push(new long[]{ System.nanoTime(), 0L });
 }
 
 public static void exit(String name) {
-    long[] frame = STACK.get().pop();
+    Deque<long[]> stack = STACK.get();
+    if (stack.isEmpty()) return; // guard against unmatched exit
+    long[] frame = stack.pop();
     long inclusiveNs = System.nanoTime() - frame[0];
     long selfNs = inclusiveNs - frame[1];
 
-    // Add inclusive time to parent's child accumulator
-    if (!STACK.get().isEmpty()) {
-        STACK.get().peek()[1] += inclusiveNs;
+    // Add inclusive time to parent frame's child accumulator
+    if (!stack.isEmpty()) {
+        stack.peek()[1] += inclusiveNs;
     }
 
-    // Atomically merge into global stats
-    STATS.merge(name, new long[]{ 1, inclusiveNs, selfNs },
+    // Atomically merge into global stats using only captured locals
+    long capturedInclusive = inclusiveNs;
+    long capturedSelf = selfNs;
+    STATS.merge(name, new long[]{ 1L, capturedInclusive, capturedSelf },
         (existing, update) -> new long[]{
-            existing[0] + 1,
-            existing[1] + inclusiveNs,
-            existing[2] + selfNs
+            existing[0] + update[0],
+            existing[1] + update[1],
+            existing[2] + update[2]
         });
 }
+
+// Called by ProfilerReport at shutdown (after all app threads terminated — safe to copy then).
+public static Map<String, long[]> snapshot() {
+    return new HashMap<>(STATS);
+}
 ```
+
+---
 
 ### `MethodStats` (data record)
 
@@ -135,29 +180,30 @@ record MethodStats(
     long totalSelfNs
 ) {
     double totalInclusiveMs() { return totalInclusiveNs / 1_000_000.0; }
-    double avgInclusiveMs()   { return totalInclusiveMs() / calls; }
+    double avgInclusiveMs()   { return calls == 0 ? 0 : totalInclusiveMs() / calls; }
     double totalSelfMs()      { return totalSelfNs / 1_000_000.0; }
-    double avgSelfMs()        { return totalSelfMs() / calls; }
+    double avgSelfMs()        { return calls == 0 ? 0 : totalSelfMs() / calls; }
 }
 ```
 
+---
+
 ### `ProfilerReport` (output)
 
-Reads `STATS` from `Profiler`, converts to `List<MethodStats>`, sorts by the configured key, takes top N, and prints a formatted table.
+Reads `Profiler.snapshot()`, converts to `List<MethodStats>`, sorts descending by the configured key, takes top N, prints a formatted table.
 
-**Output format:**
+**Table format:**
 ```
 === Profiler Report (top 10, sorted by: total inclusive time) ===
 Method                                          | Calls |  Total ms | Avg ms  | Self ms | Avg Self ms
 ------------------------------------------------+-------+-----------+---------+---------+------------
 ru.ifmo.se.pokemon.Battle#go                    |     1 |   452.310 | 452.310 |  12.004 |     12.004
 ru.ifmo.se.pokemon.Pokemon#attack               |   124 |   231.440 |   1.866 |   8.234 |      0.066
-...
 ```
 
-Sort options: `total` (totalInclusiveMs), `self` (totalSelfMs), `avg` (avgInclusiveMs).
+Sort options: `total` → `totalInclusiveMs()`, `self` → `totalSelfMs()`, `avg` → `avgInclusiveMs()`.
 
-If `csv` arg is provided, also writes a CSV file with header:
+**CSV output** (when `csv=<path>` is set): writes **all** collected methods (not just top N) with header:
 ```
 method,calls,total_ms,avg_ms,self_ms,avg_self_ms
 ```
@@ -166,60 +212,137 @@ method,calls,total_ms,avg_ms,self_ms,avg_self_ms
 
 ## Threading Model
 
-- Each thread has its own `Deque<long[]>` stack — no cross-thread contention on the stack.
-- `ConcurrentHashMap.merge()` provides atomic updates to global stats without locks.
-- The shutdown hook runs in a single thread after all application threads have stopped.
+- Each thread has its own `Deque<long[]>` — no cross-thread contention on the stack.
+- Each `transform()` call uses a fresh `new ClassPool(true)` — no shared mutable state in the transformer.
+- `ConcurrentHashMap.merge()` provides atomic updates to global stats without explicit locks.
+- The shutdown hook runs after all application threads have terminated.
+
+---
+
+## Build Configuration
+
+### `profiler/pom.xml` — key sections
+
+```xml
+<build>
+  <plugins>
+    <!-- Compile the profiler agent itself to Java 21 bytecode so Javassist
+         can parse any classes it instruments (Javassist 3.30.2 targets v65/Java 21).
+         Upgrade both this target and the Javassist version if Java 24 support is confirmed. -->
+    <plugin>
+      <groupId>org.apache.maven.plugins</groupId>
+      <artifactId>maven-compiler-plugin</artifactId>
+      <configuration>
+        <release>21</release>
+      </configuration>
+    </plugin>
+  </plugins>
+</build>
+
+<dependencies>
+  <dependency>
+    <groupId>org.javassist</groupId>
+    <artifactId>javassist</artifactId>
+    <!-- Minimum version confirmed to support Java 21+ class file versions.
+         Verify against Java 24 (class file version 68) before pinning. -->
+    <version>3.30.2-GA</version>
+  </dependency>
+</dependencies>
+
+<build>
+  <plugins>
+    <!-- Fat JAR: shade Javassist into the agent to avoid classpath conflicts -->
+    <plugin>
+      <groupId>org.apache.maven.plugins</groupId>
+      <artifactId>maven-shade-plugin</artifactId>
+      <executions>
+        <execution>
+          <phase>package</phase>
+          <goals><goal>shade</goal></goals>
+          <configuration>
+            <shadedArtifactAttached>false</shadedArtifactAttached>
+            <relocations>
+              <relocation>
+                <pattern>javassist</pattern>
+                <shadedPattern>profiler.shaded.javassist</shadedPattern>
+              </relocation>
+            </relocations>
+            <transformers>
+              <transformer implementation=
+                "org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                <manifestEntries>
+                  <Premain-Class>profiler.ProfilerAgent</Premain-Class>
+                  <Can-Redefine-Classes>false</Can-Redefine-Classes>
+                  <Can-Retransform-Classes>false</Can-Retransform-Classes>
+                </manifestEntries>
+              </transformer>
+            </transformers>
+          </configuration>
+        </execution>
+      </executions>
+    </plugin>
+  </plugins>
+</build>
+```
+
+> **Java 24 compatibility note:** Javassist 3.30.2-GA targets class file version 65 (Java 21). Java 24 uses class file version 68. Compile the Pokemon classes with `--release 21` (or match the version of `Pokemon.jar`) to stay within the range Javassist can parse. Verify compatibility early and upgrade Javassist if needed.
 
 ---
 
 ## Build & Run
 
-**Build:**
+**Build agent:**
 ```bash
 mvn clean package -pl profiler
 ```
 
-**Run Pokemon with agent:**
+**Compile Pokemon sources** (using `--release 21` to match `Pokemon.jar`; adjust if needed):
 ```bash
-java \
-  -javaagent:profiler/target/profiler-agent.jar=packages=ru.ifmo.se.pokemon;.,topN=15,sortBy=total \
-  -cp Pokemon/lib/Pokemon.jar:Pokemon/target/classes \
-  Main
+javac --release 21 \
+  -cp Pokemon/lib/Pokemon.jar \
+  -d Pokemon/target/classes \
+  Pokemon/src/*.java
 ```
 
-**Build Pokemon classes:**
+**Run Pokemon with agent** (quote the `-javaagent` arg — semicolons are shell command separators in bash):
 ```bash
-javac -cp Pokemon/lib/Pokemon.jar -d Pokemon/target/classes Pokemon/src/*.java
+java \
+  "-javaagent:profiler/target/profiler-agent.jar=packages=ru.ifmo.se.pokemon;DEFAULT_PKG,topN=15,sortBy=total,csv=report.csv" \
+  -cp Pokemon/lib/Pokemon.jar:Pokemon/target/classes \
+  Main
 ```
 
 ---
 
 ## Comparison with VisualVM
 
-1. Launch VisualVM (`jvisualvm`).
-2. Run the Pokemon battle normally (no agent).
-3. Attach VisualVM → Profiler tab → CPU sampling → Start.
-4. Run the battle → Stop profiling → Export snapshot.
-5. Run again with the custom agent.
-6. Compare top-5 hotspot methods between both tools.
-7. Document differences: sampling may miss short-lived methods; instrumentation adds overhead but catches every call.
+1. Ensure `jvisualvm` is available: `$JAVA_HOME/bin/jvisualvm` (ships with JDK).
+2. Run the Pokemon battle without the agent while VisualVM is open.
+3. Attach VisualVM → Profiler tab → CPU → Start.
+4. Wait for the battle to finish → Stop profiling → note top-5 hot methods.
+5. Run again with the custom agent → note top-5 from the report.
+6. Document differences: sampling may miss short-lived methods; instrumentation adds overhead but captures every invocation.
 
 ---
 
 ## Success Criteria
 
-- Agent JAR builds without errors via `mvn package`.
-- Pokemon battle runs to completion with agent attached.
-- Report prints at shutdown with correct call counts and non-zero times.
-- Nested method calls (e.g., `Battle#go` → `Pokemon#attack` → `Move#apply`) show correct self-time separation.
-- Top-N and sort key are configurable via agent args.
-- CSV export produces a valid file when `csv=` arg is set.
-- Comparison table with VisualVM is documented.
+- `mvn clean package -pl profiler` completes without errors.
+- Pokemon battle runs to completion with agent attached (exit code 0, report printed).
+- Report shows at least 10 rows with non-zero call counts and times.
+- Nested calls show correct self-time (self < inclusive for `Battle#go`).
+- Top-N and sort key change output correctly.
+- CSV file is produced and parseable when `csv=` is set; it contains **all** methods, not just top N.
+- Comparison table with VisualVM is documented in lab report.
 
 ---
 
-## Open Questions
+## Resolved Design Decisions
 
-- Should constructors (`<init>`) be included in profiling? (Current design: yes, they are methods.)
-- Should static initializers (`<clinit>`) be included? (Current design: skip, they run once and can cause ClassPool issues.)
-- Is there a need for a warm-up exclusion (skip first N calls per method)?
+| Question | Decision |
+|----------|----------|
+| Include `<clinit>`? | No — skip static initializers. |
+| Include `<init>`? | No — skip constructors to avoid `CannotCompileException` with `insertAfter(asFinally=true)`. |
+| `packages` separator | Semicolon. Use `DEFAULT_PKG` token for the default (unnamed) package. |
+| CSV scope | All methods (not just top N) — enables full post-processing. |
+| Startup banner | Print one line to stderr: `[Profiler] Attached. Packages: <...>` |
