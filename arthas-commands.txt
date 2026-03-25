@@ -1,0 +1,1 @@
+monitor -E -c 4 -n 1 ru.ifmo.se.pokemon.(DamageMove|Pokemon|StatusMove) (attack|setMod|getStat|applyOppDamage)
